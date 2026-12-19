@@ -26,6 +26,7 @@ A lightweight GNOME Shell extension that keeps critical deadlines and security a
 1. Clone or download this repository into your local GNOME extensions directory:
    ```bash
    git clone git@github.com:0xactlysis/Audit-Countdown.git ~/.local/share/gnome-shell/extensions/audit-countdown@0xactlysis.github.io
+   ```
 
 
 2. Restart GNOME Shell:
@@ -36,6 +37,7 @@ A lightweight GNOME Shell extension that keeps critical deadlines and security a
 3. Enable the extension using the `Extensions` app or via terminal:
 ```bash
 gnome-extensions enable audit-countdown@0xactlysis.github.io
+```
 
 
 ---

@@ -9,7 +9,10 @@ import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import { Extension } from "resource:///org/gnome/shell/extensions/extension.js";
 
-const CONFIG_PATH = GLib.get_user_config_dir() + "/audit-countdown.json";
+const CONFIG_PATH = GLib.build_filenamev([
+  GLib.get_user_config_dir(),
+  "audit-countdown.json",
+]);
 
 function parseTimeZone(tzStr) {
   if (!tzStr || typeof tzStr !== "string") tzStr = "Africa/Lagos";
@@ -17,70 +20,72 @@ function parseTimeZone(tzStr) {
   const upper = tzStr.toUpperCase();
 
   if (upper === "WAT" || upper === "WEST AFRICA TIME") {
-    return (
-      GLib.TimeZone.new_identifier("Africa/Lagos") ||
-      GLib.TimeZone.new("Africa/Lagos")
-    );
+    try {
+      return (
+        GLib.TimeZone.new_identifier("Africa/Lagos") || GLib.TimeZone.new_utc()
+      );
+    } catch (_err) {
+      return GLib.TimeZone.new_utc();
+    }
   }
   if (upper === "UTC" || upper === "GMT") return GLib.TimeZone.new_utc();
 
-  let tz = GLib.TimeZone.new_identifier(tzStr);
-  if (tz) return tz;
+  try {
+    const tz = GLib.TimeZone.new_identifier(tzStr);
+    if (tz) return tz;
+  } catch (_err) {
+    // Fall through to the extension's safe default timezone.
+  }
 
   try {
-    tz = GLib.TimeZone.new(tzStr);
-    if (tz) return tz;
-  } catch (e) {}
-
-  return (
-    GLib.TimeZone.new_identifier("Africa/Lagos") ||
-    GLib.TimeZone.new("Africa/Lagos")
-  );
+    return (
+      GLib.TimeZone.new_identifier("Africa/Lagos") || GLib.TimeZone.new_utc()
+    );
+  } catch (_err) {
+    return GLib.TimeZone.new_utc();
+  }
 }
 
 function createDateTime(dateStr, timeStr, tzStr) {
-  if (!dateStr) return null;
-  const dateParts = dateStr
-    .trim()
-    .split("-")
-    .map((v) => parseInt(v, 10));
-  if (dateParts.length !== 3 || dateParts.some(isNaN)) return null;
+  if (!dateStr || typeof dateStr !== "string") return null;
+  const dateMatch = dateStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!dateMatch) return null;
 
-  let hour = 0,
-    minute = 0;
-  if (timeStr) {
-    const timeParts = timeStr
-      .trim()
-      .split(":")
-      .map((v) => parseInt(v, 10));
-    if (!isNaN(timeParts[0])) hour = timeParts[0];
-    if (!isNaN(timeParts[1])) minute = timeParts[1];
+  const year = parseInt(dateMatch[1], 10);
+  const month = parseInt(dateMatch[2], 10);
+  const day = parseInt(dateMatch[3], 10);
+
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  if (timeStr && typeof timeStr === "string" && timeStr.trim() !== "") {
+    const timeMatch = timeStr.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+    if (!timeMatch) return null;
+
+    hour = parseInt(timeMatch[1], 10);
+    minute = parseInt(timeMatch[2], 10);
+    second = timeMatch[3] ? parseInt(timeMatch[3], 10) : 0;
+    if (hour > 23 || minute > 59 || second > 59) return null;
   }
 
   const tz = parseTimeZone(tzStr);
-  return GLib.DateTime.new(
-    tz,
-    dateParts[0],
-    dateParts[1],
-    dateParts[2],
-    hour,
-    minute,
-    0,
-  );
+  return GLib.DateTime.new(tz, year, month, day, hour, minute, second);
 }
 
 function formatDuration(seconds) {
-  if (isNaN(seconds)) return "0m";
+  if (!Number.isFinite(seconds)) return "0m";
   const absSec = Math.floor(Math.abs(seconds));
+  if (absSec > 0 && absSec < 60) return `${absSec}s`;
+
   const d = Math.floor(absSec / 86400);
   const h = Math.floor((absSec % 86400) / 3600);
   const m = Math.floor((absSec % 3600) / 60);
 
-  let parts = [];
+  const parts = [];
   if (d > 0) parts.push(`${d}d`);
   if (h > 0 || d > 0) parts.push(`${h}h`);
   parts.push(`${m}m`);
-  return parts.join(" ") || "0m";
+  return parts.join(" ");
 }
 
 function formatDualTime(dt, origTzStr) {
@@ -111,8 +116,11 @@ const AuditIndicator = GObject.registerClass(
       this._myActiveStart = null;
       this._snapshots = [];
       this._timerId = 0;
+      this._destroyed = false;
+      this._cancellable = new Gio.Cancellable();
 
       this._buildMenu();
+      this._renderSnapshots();
       this._loadConfig();
       this._startTimer();
     }
@@ -227,6 +235,12 @@ const AuditIndicator = GObject.registerClass(
       btn1Row.add_child(btn1);
       btn1Row.add_child(btn1Cancel);
       box1.add_child(btn1Row);
+
+      this._customResultsBox = new St.BoxLayout({
+        vertical: true,
+        style_class: "audit-results-box",
+      });
+      box1.add_child(this._customResultsBox);
 
       const item1 = new PopupMenu.PopupBaseMenuItem({ reactive: false });
       item1.add_child(box1);
@@ -463,6 +477,7 @@ const AuditIndicator = GObject.registerClass(
       this._myActiveStart = null;
       this._targetEndDate = null;
 
+      if (this._customResultsBox) this._customResultsBox.destroy_all_children();
       if (this._autoResultsBox) this._autoResultsBox.destroy_all_children();
       if (this._compareResultsBox)
         this._compareResultsBox.destroy_all_children();
@@ -479,10 +494,16 @@ const AuditIndicator = GObject.registerClass(
       let elapsedStr = "N/A";
       if (this._myActiveStart) {
         const elapsedSec = now.difference(this._myActiveStart) / 1000000;
-        elapsedStr = formatDuration(elapsedSec);
+        elapsedStr =
+          elapsedSec < 0
+            ? `Not started yet (in ${formatDuration(elapsedSec)})`
+            : formatDuration(elapsedSec);
       }
 
-      const origTzStr = this._origTz.get_text().trim() || "UTC";
+      const origTzStr =
+        this._origTz.get_text().trim() ||
+        this._cStartTz.get_text().trim() ||
+        "UTC";
       const snapshotObj = {
         name: vulnName,
         unixTime: now.to_unix(),
@@ -519,25 +540,30 @@ const AuditIndicator = GObject.registerClass(
       }
 
       this._snapshots.forEach((snap) => {
+        if (!snap || typeof snap !== "object") return;
+        const name = snap.name || "Unnamed Vulnerability";
+        const formattedTime = snap.formattedTime || "N/A";
+        const elapsed = snap.elapsed || "N/A";
+
         const rowBox = new St.BoxLayout({
           vertical: true,
           style_class: "audit-snapshot-item",
         });
         rowBox.add_child(
           new St.Label({
-            text: `🐞 ${snap.name}`,
+            text: `🐞 ${name}`,
             style_class: "audit-result-highlight",
           }),
         );
         rowBox.add_child(
           new St.Label({
-            text: `   Time: ${snap.formattedTime}`,
+            text: `   Time: ${formattedTime}`,
             style_class: "audit-result-text",
           }),
         );
         rowBox.add_child(
           new St.Label({
-            text: `   Elapsed from start: ${snap.elapsed}`,
+            text: `   Elapsed from start: ${elapsed}`,
             style_class: "audit-result-text",
           }),
         );
@@ -547,6 +573,7 @@ const AuditIndicator = GObject.registerClass(
 
     _onSaveCustomSchedule() {
       this._updateAuditName();
+      this._customResultsBox.destroy_all_children();
 
       const startDateText = this._cStartDate.get_text().trim();
       const startTimeText = this._cStartTime.get_text().trim() || "00:00";
@@ -559,18 +586,38 @@ const AuditIndicator = GObject.registerClass(
       const startDt = createDateTime(startDateText, startTimeText, startTzText);
       const endDt = createDateTime(endDateText, endTimeText, endTzText);
 
-      if (startDt && endDt) {
-        this._myActiveStart = startDt;
-        this._targetEndDate = endDt;
-        this.updateCountdown();
-      } else {
-        if (this._label) {
-          this._label.set_text(`${this._auditName}: Invalid Custom Dates!`);
-        }
+      if (!startDt || !endDt) {
+        this._customResultsBox.add_child(
+          new St.Label({
+            text: "Error: Invalid dates. Use YYYY-MM-DD and HH:MM.",
+            style_class: "audit-result-text",
+          }),
+        );
         console.error(
           "AuditCountdown: Invalid Custom Schedule dates provided.",
         );
+        return;
       }
+
+      if (endDt.difference(startDt) <= 0) {
+        this._customResultsBox.add_child(
+          new St.Label({
+            text: "Error: End date/time must be after start date/time.",
+            style_class: "audit-result-text",
+          }),
+        );
+        return;
+      }
+
+      this._myActiveStart = startDt;
+      this._targetEndDate = endDt;
+      this._customResultsBox.add_child(
+        new St.Label({
+          text: `Countdown set: ${formatDualTime(endDt, endTzText)}`,
+          style_class: "audit-result-highlight",
+        }),
+      );
+      this.updateCountdown();
       this._saveConfig();
     }
 
@@ -589,38 +636,49 @@ const AuditIndicator = GObject.registerClass(
 
       this._autoResultsBox.destroy_all_children();
 
-      if (origStart && origEnd) {
-        const origDurationSec = origEnd.difference(origStart) / 1000000;
-        const sysStart = GLib.DateTime.new_now_local();
-        const calcEnd = sysStart.add_seconds(origDurationSec);
-
-        this._myActiveStart = sysStart;
-        this._targetEndDate = calcEnd;
-
-        const origTzStr = this._origTz.get_text().trim() || "UTC";
-
+      if (!origStart || !origEnd) {
         this._autoResultsBox.add_child(
           new St.Label({
-            text: `Recorded Start: ${sysStart.format("%Y-%m-%d %H:%M %Z")}`,
+            text: "Error: Invalid original dates. Use YYYY-MM-DD and HH:MM.",
             style_class: "audit-result-text",
           }),
         );
-        this._autoResultsBox.add_child(
-          new St.Label({
-            text: `Calculated End: ${formatDualTime(calcEnd, origTzStr)}`,
-            style_class: "audit-result-text",
-          }),
-        );
-
-        this.updateCountdown();
-      } else {
-        this._autoResultsBox.add_child(
-          new St.Label({
-            text: `Error: Invalid original dates.`,
-            style_class: "audit-result-text",
-          }),
-        );
+        return;
       }
+
+      const origDurationSec = origEnd.difference(origStart) / 1000000;
+      if (origDurationSec <= 0) {
+        this._autoResultsBox.add_child(
+          new St.Label({
+            text: "Error: Original end date/time must be after start date/time.",
+            style_class: "audit-result-text",
+          }),
+        );
+        return;
+      }
+
+      const sysStart = GLib.DateTime.new_now_local();
+      const calcEnd = sysStart.add_seconds(origDurationSec);
+
+      this._myActiveStart = sysStart;
+      this._targetEndDate = calcEnd;
+
+      const origTzStr = this._origTz.get_text().trim() || "UTC";
+
+      this._autoResultsBox.add_child(
+        new St.Label({
+          text: `Recorded Start: ${sysStart.format("%Y-%m-%d %H:%M %Z")}`,
+          style_class: "audit-result-text",
+        }),
+      );
+      this._autoResultsBox.add_child(
+        new St.Label({
+          text: `Calculated End: ${formatDualTime(calcEnd, origTzStr)}`,
+          style_class: "audit-result-text",
+        }),
+      );
+
+      this.updateCountdown();
       this._saveConfig();
     }
 
@@ -657,18 +715,28 @@ const AuditIndicator = GObject.registerClass(
 
       if (otherSub && origStart) {
         subDuration = otherSub.difference(origStart) / 1000000;
-        addRes(`Submitter's Elapsed: ${formatDuration(subDuration)}`);
-        subValid = true;
+        if (subDuration < 0) {
+          addRes(
+            "Submitter's Elapsed: Error (submission is before start time)",
+          );
+        } else {
+          addRes(`Submitter's Elapsed: ${formatDuration(subDuration)}`);
+          subValid = true;
+        }
       } else {
-        addRes(`Submitter's Elapsed: Invalid input dates`);
+        addRes("Submitter's Elapsed: Invalid input dates");
       }
 
       if (mySub && this._myActiveStart) {
         myDuration = mySub.difference(this._myActiveStart) / 1000000;
-        addRes(`Your Elapsed Time: ${formatDuration(myDuration)}`);
-        myValid = true;
+        if (myDuration < 0) {
+          addRes("Your Elapsed Time: Error (submission is before start time)");
+        } else {
+          addRes(`Your Elapsed Time: ${formatDuration(myDuration)}`);
+          myValid = true;
+        }
       } else {
-        addRes(`Your Elapsed Time: Pending (No active start or invalid date)`);
+        addRes("Your Elapsed Time: Pending (No active start or invalid date)");
       }
 
       if (subValid && myValid) {
@@ -687,7 +755,7 @@ const AuditIndicator = GObject.registerClass(
           );
         } else {
           addRes(
-            `Result: You took the exact same duration.`,
+            "Result: You took the exact same duration.",
             "audit-result-text",
           );
         }
@@ -698,7 +766,7 @@ const AuditIndicator = GObject.registerClass(
 
     _updateAuditName() {
       const text = this._nameEntry.get_text().trim();
-      if (text) this._auditName = text;
+      this._auditName = text || "Security Audit";
     }
 
     updateCountdown() {
@@ -774,24 +842,32 @@ const AuditIndicator = GObject.registerClass(
         });
 
         const file = Gio.File.new_for_path(CONFIG_PATH);
+        const parentDir = file.get_parent();
+        if (parentDir && !parentDir.query_exists(null)) {
+          try {
+            parentDir.make_directory_with_parents(null);
+          } catch (dirErr) {
+            if (!dirErr.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS))
+              throw dirErr;
+          }
+        }
+
         file.replace_contents_bytes_async(
           new GLib.Bytes(data),
           null,
           false,
           Gio.FileCreateFlags.NONE,
-          null,
+          this._cancellable,
           (f, res) => {
             try {
-              // FIX: g_file_replace_contents_bytes_async() is finished with
-              // replace_contents_finish(), NOT replace_contents_bytes_finish()
-              // (that method does not exist and was throwing a TypeError
-              // on every single save).
               f.replace_contents_finish(res);
             } catch (err) {
-              console.error(
-                "AuditCountdown: Failed to finish writing config",
-                err,
-              );
+              if (!err.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
+                console.error(
+                  "AuditCountdown: Failed to finish writing config",
+                  err,
+                );
+              }
             }
           },
         );
@@ -805,56 +881,69 @@ const AuditIndicator = GObject.registerClass(
         const file = Gio.File.new_for_path(CONFIG_PATH);
         if (!file.query_exists(null)) return;
 
-        file.load_contents_async(null, (obj, res) => {
+        file.load_contents_async(this._cancellable, (obj, res) => {
           try {
             const [success, contents] = obj.load_contents_finish(res);
-            if (success) {
-              const data = JSON.parse(new TextDecoder().decode(contents));
-              if (data.name) this._nameEntry.set_text(data.name);
-              if (data.cStartDate) this._cStartDate.set_text(data.cStartDate);
-              if (data.cStartTime) this._cStartTime.set_text(data.cStartTime);
-              if (data.cStartTz) this._cStartTz.set_text(data.cStartTz);
-              if (data.cEndDate) this._cEndDate.set_text(data.cEndDate);
-              if (data.cEndTime) this._cEndTime.set_text(data.cEndTime);
-              if (data.cEndTz) this._cEndTz.set_text(data.cEndTz);
-              if (data.origStartDate)
-                this._origStartDate.set_text(data.origStartDate);
-              if (data.origStartTime)
-                this._origStartTime.set_text(data.origStartTime);
-              if (data.origTz) this._origTz.set_text(data.origTz);
-              if (data.origEndDate)
-                this._origEndDate.set_text(data.origEndDate);
-              if (data.origEndTime)
-                this._origEndTime.set_text(data.origEndTime);
-              if (data.otherSubDate)
-                this._otherSubDate.set_text(data.otherSubDate);
-              if (data.otherSubTime)
-                this._otherSubTime.set_text(data.otherSubTime);
-              if (data.otherSubTz) this._otherSubTz.set_text(data.otherSubTz);
-              if (data.mySubDate) this._mySubDate.set_text(data.mySubDate);
-              if (data.mySubTime) this._mySubTime.set_text(data.mySubTime);
-              if (data.mySubTz) this._mySubTz.set_text(data.mySubTz);
+            if (!success || this._destroyed) return;
 
-              if (data.myActiveStartUnix) {
-                this._myActiveStart = GLib.DateTime.new_from_unix_local(
-                  data.myActiveStartUnix,
-                );
-              }
-              if (data.myTargetEndUnix) {
-                this._targetEndDate = GLib.DateTime.new_from_unix_local(
-                  data.myTargetEndUnix,
-                );
-              }
-              if (data.snapshots && Array.isArray(data.snapshots)) {
-                this._snapshots = data.snapshots;
-                this._renderSnapshots();
-              }
+            const data = JSON.parse(new TextDecoder().decode(contents));
+            if (!data || typeof data !== "object") return;
 
-              this._updateAuditName();
-              this.updateCountdown();
+            const stringFields = [
+              ["name", this._nameEntry],
+              ["cStartDate", this._cStartDate],
+              ["cStartTime", this._cStartTime],
+              ["cStartTz", this._cStartTz],
+              ["cEndDate", this._cEndDate],
+              ["cEndTime", this._cEndTime],
+              ["cEndTz", this._cEndTz],
+              ["origStartDate", this._origStartDate],
+              ["origStartTime", this._origStartTime],
+              ["origTz", this._origTz],
+              ["origEndDate", this._origEndDate],
+              ["origEndTime", this._origEndTime],
+              ["otherSubDate", this._otherSubDate],
+              ["otherSubTime", this._otherSubTime],
+              ["otherSubTz", this._otherSubTz],
+              ["mySubDate", this._mySubDate],
+              ["mySubTime", this._mySubTime],
+              ["mySubTz", this._mySubTz],
+            ];
+            for (const [field, entry] of stringFields) {
+              if (typeof data[field] === "string") {
+                entry.set_text(data[field]);
+              }
             }
+
+            if (
+              typeof data.myActiveStartUnix === "number" &&
+              Number.isFinite(data.myActiveStartUnix)
+            ) {
+              this._myActiveStart = GLib.DateTime.new_from_unix_local(
+                data.myActiveStartUnix,
+              );
+            }
+            if (
+              typeof data.myTargetEndUnix === "number" &&
+              Number.isFinite(data.myTargetEndUnix)
+            ) {
+              this._targetEndDate = GLib.DateTime.new_from_unix_local(
+                data.myTargetEndUnix,
+              );
+            }
+            if (Array.isArray(data.snapshots)) {
+              this._snapshots = data.snapshots.filter(
+                (snap) => snap && typeof snap === "object",
+              );
+              this._renderSnapshots();
+            }
+
+            this._updateAuditName();
+            this.updateCountdown();
           } catch (e) {
-            console.error("AuditCountdown: Failed to parse loaded config", e);
+            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
+              console.error("AuditCountdown: Failed to parse loaded config", e);
+            }
           }
         });
       } catch (e) {
@@ -863,11 +952,23 @@ const AuditIndicator = GObject.registerClass(
     }
 
     destroy() {
+      this._destroyed = true;
+      if (this._cancellable) {
+        this._cancellable.cancel();
+        this._cancellable = null;
+      }
       this._stopTimer();
       super.destroy();
     }
   },
 );
+
+export {
+  parseTimeZone,
+  createDateTime,
+  formatDuration,
+  formatDualTime,
+};
 
 export default class AuditCountdownExtension extends Extension {
   enable() {
